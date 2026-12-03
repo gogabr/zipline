@@ -177,7 +177,6 @@ public final class app/cash/zipline/Zipline : java/lang/AutoCloseable {
 	public final fun bind (Ljava/lang/String;Lapp/cash/zipline/ZiplineService;)V
 	public final fun bind (Ljava/lang/String;Lapp/cash/zipline/ZiplineService;Lapp/cash/zipline/internal/bridge/ZiplineServiceAdapter;)V
 	public fun close ()V
-	public final fun close (Z)V
 	public final fun getEventListener ()Lapp/cash/zipline/EventListener;
 	public final fun getJsEngine ()Lapp/cash/zipline/JsEngine;
 	public final fun getJson ()Lkotlinx/serialization/json/Json;

@@ -142,7 +142,11 @@ if(ANDROID)
   endif()
   set(HERMES_ENABLE_TOOLS OFF)
   set(HERMES_ENABLE_INTL FALSE)
-  set(HERMES_UNICODE_LITE TRUE)
+  # Unicode comes from native/PlatformUnicodeAndroid.cpp (JNI into a Kotlin helper) instead of
+  # Hermes' fbjni-based Java backend. LITE must be off, otherwise Hermes' CMakeLists would both
+  # pick the stub source file and define HERMES_PLATFORM_UNICODE=LITE, giving the symbols a body
+  # that competes with the shim.
+  set(HERMES_UNICODE_LITE FALSE)
   set(HERMES_BUILD_SHARED_JSI OFF)
   set(HERMESVM_HEAP_HV_MODE "HEAP_HV_PREFER32")
   set(HERMES_STATIC_LINK_INTL TRUE)
@@ -162,8 +166,13 @@ if(ANDROID)
   add_subdirectory("${HERMES_SRC}" "${_hermes_subdir}")
 
   # Add glue sources to hermesvm via a static lib, then link it in.
-  # Android includes both core and JNI sources.
-  add_library(zipline_glue STATIC ${GLUE_CORE_SOURCES} ${GLUE_JNI_SOURCES})
+  # Android includes both core and JNI sources. PlatformUnicodeAndroid.cpp is listed here and not
+  # in GLUE_JNI_SOURCES because that list is also compiled into the macOS/Linux host library, where
+  # PlatformUnicodeCF.cpp / PlatformUnicodeLite.cpp already define the same symbols.
+  add_library(zipline_glue STATIC
+    ${GLUE_CORE_SOURCES}
+    ${GLUE_JNI_SOURCES}
+    ${HERMES_SRC}/../PlatformUnicodeAndroid.cpp)
   target_include_directories(zipline_glue PRIVATE
     ${_GLUE_INCLUDES}
     "${_hermes_subdir}/external/llvh/include")
@@ -249,7 +258,10 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
   endif()
   set(HERMES_ENABLE_TOOLS OFF)
   set(HERMES_ENABLE_INTL FALSE)
-  set(HERMES_UNICODE_LITE TRUE)
+  # Unicode comes from Hermes' own CoreFoundation backend rather than the Lite stub:
+  # the stub leaves every non-ASCII string untransformed. HERMES_ENABLE_INTL stays off,
+  # so toLocale*/localeCompare use the device locale through platform_unicode.
+  set(HERMES_UNICODE_LITE FALSE)
   set(HERMES_BUILD_SHARED_JSI OFF)
   # When producing a static archive we do not need an Apple framework.
   if(HERMES_IOS_STATIC)

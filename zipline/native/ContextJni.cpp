@@ -21,6 +21,7 @@
 #include "ExceptionThrowers.h"
 #include "InboundCallChannel.h"
 #include "OutboundCallChannelJni.h"
+#include "PlatformUnicodeAndroid.h"
 #include "bridge_dispatch.h"
 
 
@@ -215,6 +216,12 @@ ContextJni::ContextJni(JNIEnv* env, bool forceEagerCompilation)
       pendingJavaException(nullptr) {
   env->GetJavaVM(&javaVm);
   jsThreadId = std::this_thread::get_id();
+
+  // Resolve the Unicode helper here, while this thread still has a Java frame: FindClass from a
+  // native thread attached later would resolve against the boot class path and miss app classes.
+#ifdef __ANDROID__
+  zipline::initializePlatformUnicodeJni(env);
+#endif
 
   // Helper to look up a static method on a class, gracefully handling
   // a null class. Returns null if either the class or the method is missing.

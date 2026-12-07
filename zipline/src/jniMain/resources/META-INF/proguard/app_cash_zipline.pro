@@ -33,3 +33,8 @@
 -keepclassmembers class kotlin.Pair {
   <init>(java.lang.Object, java.lang.Object);
 }
+
+# Class and the four static method names are resolved from JNI code
+# (native/PlatformUnicodeAndroid.cpp); without this, R8 renames the class in release builds and
+# every non-ASCII case conversion silently degrades to the no-op fallback.
+-keep class app.cash.zipline.internal.AndroidUnicodeUtils { *; }

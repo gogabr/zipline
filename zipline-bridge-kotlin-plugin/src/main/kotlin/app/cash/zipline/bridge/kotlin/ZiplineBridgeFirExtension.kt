@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirConstructor
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationOrigin
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.declarations.hasAnnotation
 import org.jetbrains.kotlin.fir.extensions.FirDeclarationGenerationExtension
 import org.jetbrains.kotlin.fir.extensions.FirDeclarationPredicateRegistrar
 import org.jetbrains.kotlin.fir.extensions.MemberGenerationContext
@@ -19,6 +20,8 @@ import org.jetbrains.kotlin.fir.plugin.createConstructor
 import org.jetbrains.kotlin.fir.plugin.createMemberFunction
 import org.jetbrains.kotlin.fir.plugin.createNestedClass
 import org.jetbrains.kotlin.fir.resolve.getContainingClassSymbol
+import org.jetbrains.kotlin.fir.resolve.lookupSuperTypes
+import org.jetbrains.kotlin.fir.resolve.toRegularClassSymbol
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.symbols.impl.FirClassLikeSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirClassSymbol
@@ -33,6 +36,7 @@ import org.jetbrains.kotlin.fir.types.constructType
 import org.jetbrains.kotlin.fir.types.typeContext
 import org.jetbrains.kotlin.fir.types.withNullability
 import org.jetbrains.kotlin.name.CallableId
+import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.name.SpecialNames
@@ -78,10 +82,11 @@ private val WITH_HOST_2_JS = FqName("app.cash.zipline.bridge.support.WithHost2JS
 /**
  * Declares the construction factory that the generated host bridges call.
  *
- * The factory is a member of a classifier NESTED in the annotated class -- its companion when the
- * source declares one, otherwise a generated object named [BRIDGE_CONTAINER_NAME] -- because a
- * default-value expression may call a `private` top-level declaration of the class's file or a
- * `private` companion member; nothing outside the class sees both. The body is filled in by
+ * The factory is a member of a classifier NESTED in the annotated class -- a generated object named
+ * [BRIDGE_CONTAINER_NAME] (never the class's own companion, which another plugin may claim; see the
+ * [BRIDGE_CONTAINER_NAME] docs) -- because a default-value expression may call a `private` top-level
+ * declaration of the class's file or a `private` companion member; nothing outside the class sees
+ * both. The body is filled in by
  * [ZiplineBridgeIrGenerationExtension], which is where the real default expressions live: this phase
  * only states the signature, so that the bridge text the generators emit can name the function.
  *
@@ -104,15 +109,20 @@ class ZiplineBridgeFirExtension(session: FirSession) : FirDeclarationGenerationE
     register(withHost2Js)
   }
 
+  @OptIn(SymbolInternals::class)
   override fun getNestedClassifiersNames(
     classSymbol: FirClassSymbol<*>,
     context: NestedClassGenerationContext,
   ): Set<Name> = when {
-    !classSymbol.needsBridgeCreate() -> emptySet()
+    // Runs during COMPANION_GENERATION for every source class, before annotation types and
+    // supertypes are resolved: only syntactic checks and the predicate index are safe here. The
+    // full supertype check runs in generateNestedClassLikeDeclaration, which is only asked for
+    // the classifier once a caller actually looks `Bridge` up (after SUPER_TYPES).
+    !classSymbol.isBridgeCandidate() -> emptySet()
 
-    // A `Bridge` the source declares itself is left alone; the IR pass reports the clash, because
-    // this phase has no message collector to report it with.
     classSymbol.declaresOwnBridgeContainer() -> emptySet()
+
+    !classSymbol.hasDirectBridgeAnnotation() && classSymbol.fir.superTypeRefs.isEmpty() -> emptySet()
 
     else -> setOf(BRIDGE_CONTAINER_NAME)
   }
@@ -216,23 +226,46 @@ class ZiplineBridgeFirExtension(session: FirSession) : FirDeclarationGenerationE
   /** The annotated class that owns the generated container; null for any other classifier. */
   private fun FirClassSymbol<*>.bridgeTargetClass(): FirClassSymbol<*>? = if (isBridgeGeneratedContainer()) getContainingClassSymbol() as? FirClassSymbol<*> else null
 
+  /** The syntactic preconditions for a factory: a concrete regular class with a primary constructor. */
+  @OptIn(SymbolInternals::class)
+  private fun FirClassSymbol<*>.isBridgeCandidate(): Boolean {
+    if (this !is FirRegularClassSymbol) return false
+    if (fir.classKind != ClassKind.CLASS) return false
+    val modality = rawStatus.modality
+    if (modality != null && modality != Modality.FINAL && modality != Modality.OPEN) return false
+    return primaryConstructorOfItsOwn() != null
+  }
+
+  /** Direct annotation check via the pre-indexed predicate provider (safe before annotations resolve). */
+  private fun FirClassSymbol<*>.hasDirectBridgeAnnotation(): Boolean = session.predicateBasedProvider.matches(withJs2Host, this) ||
+    session.predicateBasedProvider.matches(withHost2Js, this)
+
   /**
-   * Every bridged class with a primary constructor of its own gets the factory.
+   * Every bridged concrete class with a primary constructor of its own gets the factory.
    *
    * This used to require at least one default, on the reasoning that with none every argument
    * arrives. That held for the constructor call and missed the bridge: the host->guest path stamps an
    * object from the guest's prototype, so a class whose constructor computes a property, runs an
    * initializer or validates an argument was handed an instance that skipped its own setup — defaults
    * or not. With the guest constructing through this factory, the constructor runs either way.
+   *
+   * Only concrete classes get the factory: `abstract` and `sealed` classes cannot be instantiated,
+   * so emitting `bridgeCreate` for them would place `new` on an abstract class in bytecode. Bridge
+   * annotations are sticky, so an unannotated concrete subclass still receives its own factory when
+   * a supertype is annotated; that check traverses resolved supertypes rather than a
+   * `DeclarationPredicate` because `ancestorAnnotated` matches lexical nesting, not inheritance.
    */
   @OptIn(SymbolInternals::class)
   private fun FirClassSymbol<*>.needsBridgeCreate(): Boolean {
-    if (this !is FirRegularClassSymbol) return false
-    if (fir.classKind == ClassKind.ENUM_CLASS || fir.classKind == ClassKind.OBJECT) return false
-    val annotated = session.predicateBasedProvider.matches(withJs2Host, this) ||
-      session.predicateBasedProvider.matches(withHost2Js, this)
-    if (!annotated) return false
-    return primaryConstructorOfItsOwn() != null
+    if (!isBridgeCandidate()) return false
+    if (hasDirectBridgeAnnotation()) return true
+    if (fir.superTypeRefs.isEmpty()) return false
+    return lookupSuperTypes(this, lookupInterfaces = true, deep = true, useSiteSession = session)
+      .any { superType ->
+        val superSymbol = superType.toRegularClassSymbol(session) ?: return@any false
+        superSymbol.hasAnnotation(WITH_JS2HOST_BRIDGE_CLASS_ID, session) ||
+          superSymbol.hasAnnotation(WITH_HOST2JS_BRIDGE_CLASS_ID, session)
+      }
   }
 
   /**

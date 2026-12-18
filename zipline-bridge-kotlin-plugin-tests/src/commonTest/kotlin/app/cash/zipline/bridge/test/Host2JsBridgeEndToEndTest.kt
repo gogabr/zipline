@@ -337,6 +337,54 @@ class Host2JsBridgeEndToEndTest {
   }
 
   @Test
+  fun sealedBaseChildRoundTripsAndOmitsDefaults() {
+    // All arguments supplied: base-typed field crosses via the child's runtime converter.
+    val roundTripped = roundTrip(BridgedTestValues.sealedHolder) as BridgedSealedHolder
+    val child = roundTripped.value as BridgedSealedChild
+    assertEquals("child", child.baseTag)
+    assertEquals(7, child.own)
+    assertEquals(
+      "child|7",
+      host.callGuestFunction("describeBridgedSealedHolder", listOf(BridgedTestValues.sealedHolder)),
+    )
+
+    // Host -> guest with `own` genuinely absent from the fields object: the guest's create-factory
+    // sees no `own` and bridgeCreate evaluates the child's declared default (7).
+    val guestDefaulted = host.evaluateForBridge(
+      """
+      (function () {
+        var factories = globalThis.__zipline_bridgeFactories;
+        var child = factories.create_app_cash_zipline_bridge_test_BridgedSealedChild({ baseTag: 'child' });
+        var holder = factories.create_app_cash_zipline_bridge_test_BridgedSealedHolder({ value: child });
+        return describeBridgedSealedHolder(holder);
+      })()
+      """.trimIndent(),
+    )
+    assertEquals("child|7", guestDefaulted)
+
+    // Guest -> host with `own` genuinely absent from the JS carrier: the host decoder takes the
+    // masked-constructor / bridgeCreate default path and still gets 7.
+    val hostDecoded = host.evaluateForBridge(
+      """
+      (function () {
+        var proto = globalThis.__zipline_bridgePrototypes['app.cash.zipline.bridge.test.BridgedSealedChild'];
+        var obj = Object.create(proto);
+        Object.defineProperty(obj, 'baseTag', { value: 'child', enumerable: true });
+        return obj;
+      })()
+      """.trimIndent(),
+    ) as BridgedSealedChild
+    assertEquals("child", hostDecoded.baseTag)
+    assertEquals(7, hostDecoded.own)
+
+    // Guest -> host: the guest provides a holder; the host decodes the sealed base to the child.
+    val fromGuest = host.callGuestFunction("provideBridgedSealedHolder", emptyList()) as BridgedSealedHolder
+    val guestChild = fromGuest.value as BridgedSealedChild
+    assertEquals("child", guestChild.baseTag)
+    assertEquals(7, guestChild.own)
+  }
+
+  @Test
   fun stringAnnotationNested() {
     // Data class child of a sealed interface whose payload holds another bridged data class
     // (Long, inline, enum, nullable-structured fields) - the AnnotatedStringRange shape.

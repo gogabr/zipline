@@ -3,6 +3,8 @@ package app.cash.zipline.bridge.kotlin
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
+import org.jetbrains.kotlin.descriptors.ClassKind
+import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.builders.IrBuilderWithScope
@@ -30,8 +32,6 @@ import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpressionBody
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
-import org.jetbrains.kotlin.ir.types.classFqName
-import org.jetbrains.kotlin.ir.types.defaultType
 import org.jetbrains.kotlin.ir.util.classId
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.functions
@@ -99,7 +99,15 @@ private fun IrDeclaration.isBridgeGenerated(): Boolean = (origin as? IrDeclarati
  * a voice.
  */
 private fun reportBridgeContainerConflict(clazz: IrClass, context: IrPluginContext) {
-  if (clazz.annotations.none { it.type.classFqName?.asString() in BRIDGE_ANNOTATION_FQ_NAMES }) return
+  // Only concrete classes with a primary constructor receive a generated `Bridge` holder; other
+  // declarations (abstract/sealed bases, interfaces, objects, enums) are left alone so a nested
+  // classifier named `Bridge` on them is not falsely reported.
+  if (clazz.kind != ClassKind.CLASS) return
+  if (clazz.modality == Modality.ABSTRACT || clazz.modality == Modality.SEALED) return
+  if (clazz.primaryConstructor == null) return
+  // `hasWith*BridgeAnnotation` walks supertypes, so this also covers concrete subclasses that
+  // inherit the bridge annotation from an abstract/sealed base or interface.
+  if (!hasWithJS2HostBridgeAnnotation(clazz) && !hasWithHost2JSBridgeAnnotation(clazz)) return
   val foreign = clazz.declarations
     .filterIsInstance<IrClass>()
     .filter { it.name == BRIDGE_CONTAINER_NAME && !it.isBridgeGenerated() }
@@ -112,12 +120,6 @@ private fun reportBridgeContainerConflict(clazz: IrClass, context: IrPluginConte
       "generated object is what the generated host bridges reach through to construct $ownerName.",
   )
 }
-
-/** The annotations that make a class a bridge payload, and so a class the plugin nests a `Bridge` in. */
-private val BRIDGE_ANNOTATION_FQ_NAMES = setOf(
-  "app.cash.zipline.bridge.support.WithJS2HostBridge",
-  "app.cash.zipline.bridge.support.WithHost2JSBridge",
-)
 
 /**
  * Fail the build when a bridged class declares `bridgeCreate` of its own.

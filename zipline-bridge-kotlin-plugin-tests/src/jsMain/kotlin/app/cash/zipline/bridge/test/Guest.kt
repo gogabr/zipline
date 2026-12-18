@@ -156,6 +156,9 @@ class NotBridgedGuest(val payload: String)
 @JsExport
 fun provideNotBridgedGuest(): NotBridgedGuest = NotBridgedGuest("nope")
 
+@JsExport
+fun provideBridgedSealedHolder(): BridgedSealedHolder = BridgedTestValues.sealedHolder
+
 /**
  * Host-to-JS bridge harness entry points.
  *
@@ -172,6 +175,9 @@ fun echoHostValue(value: Any?): Any? = value
 
 @JsExport
 fun stringifyHostValue(value: Any?): String = JSON.stringify(value)
+
+@JsExport
+fun describeBridgedSealedHolder(value: BridgedSealedHolder): String = "${value.value.baseTag}|${(value.value as BridgedSealedChild).own}"
 
 @JsExport
 fun describeNarrowScalarProbe(value: BridgedNarrowScalarProbe): String = listOf(value.b, value.s, value.c, value.u, value.ub, value.us, value.ul).joinToString("|")

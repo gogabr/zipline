@@ -174,13 +174,26 @@ private fun IrProperty.resolveBackingField(): IrField? {
   return overridden?.resolveBackingField()
 }
 
-/** The raw `@HostName` value of [property], empty string included; null when the annotation is absent. */
+/**
+ * The raw `@HostName` value of [property], empty string included; null when the annotation is absent.
+ *
+ * Walks the override chain (including interface declarations) so a non-overridden property whose
+ * `@HostName` lives on an abstract/sealed base or interface declaration still reports its alias on
+ * the concrete subclass's fake override.
+ */
 internal fun hostNameRaw(property: IrProperty): String? {
   val annotation = property.annotations.firstOrNull {
     it.symbol.owner.returnType.getClass()?.classId == HOST_NAME_CLASS_ID
-  } ?: return null
-  val argument = annotation.arguments.getOrNull(0) ?: return null
-  return (argument as? org.jetbrains.kotlin.ir.expressions.IrConst)?.value as? String
+  }
+  if (annotation != null) {
+    val argument = annotation.arguments.getOrNull(0) ?: return null
+    return (argument as? org.jetbrains.kotlin.ir.expressions.IrConst)?.value as? String
+  }
+  for (overridden in property.overriddenSymbols) {
+    val inherited = hostNameRaw(overridden.owner)
+    if (inherited != null) return inherited
+  }
+  return null
 }
 
 /** The `@HostName("old")` value of [property]; null when absent or empty. */

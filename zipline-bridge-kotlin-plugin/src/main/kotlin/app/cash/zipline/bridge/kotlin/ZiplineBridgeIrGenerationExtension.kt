@@ -72,9 +72,9 @@ class ZiplineBridgeIrGenerationExtension(
     // -- CLV-88: compile-time safety subset (platform-independent contract) --
     validateBridgeSafety(moduleFragment, pluginContext, dispatchClasses, host2JsClasses)
 
-    // Nothing left to generate when no bridge-annotated class exists; @Bridged sites are still
+    // Nothing left to generate when no bridge-annotated concrete class exists; @Bridged sites are still
     // validated above, since they need no generated code.
-    if (annotatedClasses.isEmpty() && host2JsClasses.isEmpty()) return
+    if (dispatchClasses.isEmpty() && host2JsClasses.isEmpty()) return
 
     // -- @HostName validation (a bad alias would silently break one side of a mixed deployment) --
     validateHostNames(
@@ -92,8 +92,8 @@ class ZiplineBridgeIrGenerationExtension(
 
     // -- C/JNI bridge generation (Android) --
     if (cOutputDir != null) {
-      generateCBridges(cOutputDir, annotatedClasses, host2JsClasses)
-      generateKeepNames(cOutputDir, annotatedClasses)
+      generateCBridges(cOutputDir, dispatchClasses, host2JsClasses)
+      generateKeepNames(cOutputDir, dispatchClasses)
       // JVM member injection: the external convertToJs(J)J native method, implemented by the
       // generated C. Injected with the C generation so the member and its implementation exist
       // together.

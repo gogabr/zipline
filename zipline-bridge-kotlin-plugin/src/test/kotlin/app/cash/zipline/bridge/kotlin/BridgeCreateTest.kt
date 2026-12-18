@@ -260,6 +260,244 @@ class BridgeCreateTest {
     assertEquals(listOf(17, 39), readBack(clazz, instance, "getP17", "getP39"))
   }
 
+  /** Annotated abstract and sealed bases cannot be instantiated, so they get no generated Bridge. */
+  @Test
+  fun `annotated sealed and abstract classes get no Bridge holder`() {
+    val result = compile(
+      SourceFile.kotlin(
+        "Bases.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        sealed class SealedBase(val base: Int = 1)
+
+        @WithJS2HostBridge
+        abstract class AbstractBase(val base: Int = 2)
+        """,
+      ),
+      plugin = BridgeCreateTestRegistrar(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+    val sealedBase = result.classLoader.loadClass("com.example.SealedBase")
+    assertTrue(sealedBase.classes.none { it.simpleName == "Bridge" }, "sealed base must have no Bridge")
+    val abstractBase = result.classLoader.loadClass("com.example.AbstractBase")
+    assertTrue(abstractBase.classes.none { it.simpleName == "Bridge" }, "abstract base must have no Bridge")
+  }
+
+  /**
+   * Bridge annotations are sticky: an unannotated concrete subclass of an annotated sealed/abstract
+   * base (even one declared before its base in source) receives its own factory and evaluates its
+   * declared defaults when parameters are omitted.
+   */
+  @Test
+  fun `unannotated concrete subclass of annotated base gets a factory`() {
+    val result = compile(
+      SourceFile.kotlin(
+        "Hierarchy.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        class ChildOfSealed(val own: Int = 10) : SealedBase()
+
+        class ChildOfAbstract(val own: Int = 20) : AbstractBase()
+
+        @WithJS2HostBridge
+        sealed class SealedBase(val base: Int = 1)
+
+        @WithJS2HostBridge
+        abstract class AbstractBase(val base: Int = 2)
+        """,
+      ),
+      plugin = BridgeCreateTestRegistrar(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+    val sealedChild = result.classLoader.loadClass("com.example.ChildOfSealed")
+    val sealedInstance = factoryOf(sealedChild).invoke(holderOf(sealedChild), 0b1, 0)
+    assertEquals(listOf(10), readBack(sealedChild, sealedInstance, "getOwn"))
+
+    val abstractChild = result.classLoader.loadClass("com.example.ChildOfAbstract")
+    val abstractInstance = factoryOf(abstractChild).invoke(holderOf(abstractChild), 0b1, 0)
+    assertEquals(listOf(20), readBack(abstractChild, abstractInstance, "getOwn"))
+  }
+
+  /** A concrete class implementing an annotated interface receives a factory and its defaults. */
+  @Test
+  fun `unannotated concrete implementer of annotated interface gets a factory`() {
+    val result = compile(
+      SourceFile.kotlin(
+        "Iface.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        interface Base
+
+        class Impl(val own: Int = 30) : Base
+        """,
+      ),
+      plugin = BridgeCreateTestRegistrar(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+    val impl = result.classLoader.loadClass("com.example.Impl")
+    val instance = factoryOf(impl).invoke(holderOf(impl), 0b1, 0)
+    assertEquals(listOf(30), readBack(impl, instance, "getOwn"))
+  }
+
+  /** Annotated supertypes from a separately compiled dependency module are sticky too. */
+  @Test
+  fun `unannotated subclass of dependency-module annotated supertypes gets a factory`() {
+    val dep = compile(
+      SourceFile.kotlin(
+        "DepBases.kt",
+        """
+        package dep
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        abstract class DepAbstract(val base: Int = 1)
+
+        @WithJS2HostBridge
+        interface DepInterface
+        """,
+      ),
+      plugin = BridgeCreateTestRegistrar(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, dep.exitCode, dep.messages)
+
+    val consumer = KotlinCompilation().apply {
+      sources = listOf(
+        SourceFile.kotlin(
+          "Consumer.kt",
+          """
+          package com.example
+
+          class LocalFromAbstract(val own: Int = 40) : dep.DepAbstract()
+
+          class LocalFromInterface(val own: Int = 50) : dep.DepInterface
+          """,
+        ),
+      )
+      compilerPluginRegistrars = listOf(BridgeCreateTestRegistrar())
+      inheritClassPath = true
+      classpaths = listOf(dep.outputDirectory)
+    }.compile()
+    assertEquals(KotlinCompilation.ExitCode.OK, consumer.exitCode, consumer.messages)
+
+    val fromAbstract = consumer.classLoader.loadClass("com.example.LocalFromAbstract")
+    assertEquals(listOf(40), readBack(fromAbstract, factoryOf(fromAbstract).invoke(holderOf(fromAbstract), 0b1, 0), "getOwn"))
+    val fromInterface = consumer.classLoader.loadClass("com.example.LocalFromInterface")
+    assertEquals(listOf(50), readBack(fromInterface, factoryOf(fromInterface).invoke(holderOf(fromInterface), 0b1, 0), "getOwn"))
+  }
+
+  /**
+   * A nested classifier named `Bridge` on a declaration that never receives a synthesized holder
+   * (sealed/abstract class, interface, object, enum) is not a collision and must compile cleanly.
+   */
+  @Test
+  fun `nested Bridge on declarations without a synthesized holder compiles`() {
+    val result = compile(
+      SourceFile.kotlin(
+        "NoClash.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        sealed class SealedOwner {
+          class Bridge(val x: Int) : SealedOwner()
+        }
+
+        @WithJS2HostBridge
+        abstract class AbstractOwner {
+          object Bridge
+        }
+
+        @WithJS2HostBridge
+        sealed interface InterfaceOwner {
+          class Bridge
+        }
+
+        @WithJS2HostBridge
+        object ObjectOwner {
+          class Bridge
+        }
+
+        @WithJS2HostBridge
+        enum class EnumOwner {
+          A;
+          class Bridge
+        }
+        """,
+      ),
+      plugin = BridgeCreateTestRegistrar(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+  }
+
+  /** An unannotated concrete implementer of an annotated interface is still checked for `Bridge`. */
+  @Test
+  fun `object Bridge inside concrete implementer of annotated interface fails`() {
+    val result = compile(
+      SourceFile.kotlin(
+        "IfaceClash.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        interface AnnotatedInterface
+
+        class Implementer : AnnotatedInterface {
+          object Bridge
+        }
+        """,
+      ),
+      plugin = BridgeCreateTestRegistrar(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue("com.example.Implementer" in result.messages, result.messages)
+    assertTrue("Bridge" in result.messages, result.messages)
+  }
+
+  /** An inheriting concrete subclass still fails loudly when it declares a `Bridge` of its own. */
+  @Test
+  fun `object Bridge inside inheriting concrete subclass still fails`() {
+    val result = compile(
+      SourceFile.kotlin(
+        "SubClash.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        sealed class SealedParent(val base: Int = 1)
+
+        class Sub(val own: Int = 2) : SealedParent() {
+          object Bridge
+        }
+        """,
+      ),
+      plugin = BridgeCreateTestRegistrar(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
+    assertTrue("com.example.Sub" in result.messages, result.messages)
+    assertTrue("Bridge" in result.messages, result.messages)
+  }
+
   /**
    * When an earlier parameter takes its own default, a later default that mentions it must see that
    * default and not the placeholder the caller passed for it: `b` is 6, not 1. This is why the body

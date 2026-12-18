@@ -64,6 +64,10 @@ actual class TestHost2Js actual constructor() {
         "return require('$GUEST_MODULE').app.cash.zipline.bridge.test.describeRichEnum(v); }; " +
         "globalThis.describeOp = function (v) { " +
         "return require('$GUEST_MODULE').app.cash.zipline.bridge.test.describeOp(v); }; " +
+        "globalThis.describeBridgedSealedHolder = function (v) { " +
+        "return require('$GUEST_MODULE').app.cash.zipline.bridge.test.describeBridgedSealedHolder(v); }; " +
+        "globalThis.provideBridgedSealedHolder = function () { " +
+        "return require('$GUEST_MODULE').app.cash.zipline.bridge.test.provideBridgedSealedHolder(); }; " +
         "globalThis.describeEnumDefaults = function (v) { " +
         "return require('$GUEST_MODULE').app.cash.zipline.bridge.test.describeEnumDefaults(v); }; 0",
       "host2js_test_globals.js",

@@ -521,6 +521,25 @@ class LineHeightStyle {
   data class Alignment(val value: Int)
 }
 
+/**
+ * An annotated sealed class hierarchy: the base carries a property and an annotation, and its
+ * concrete child is deliberately unannotated so sticky annotation inheritance and the child's
+ * generated factory are exercised end to end. [BridgedSealedHolder] holds the child behind the
+ * sealed base type, matching how compose-live passes `Brush`-like values across the bridge.
+ */
+@WithJS2HostBridge
+@WithHost2JSBridge
+public sealed class BridgedSealedBase(open val baseTag: String = "base")
+
+public class BridgedSealedChild(
+  override val baseTag: String = "child",
+  public val own: Int = 7,
+) : BridgedSealedBase(baseTag)
+
+@WithJS2HostBridge
+@WithHost2JSBridge
+data class BridgedSealedHolder(val value: BridgedSealedBase)
+
 @WithJS2HostBridge
 @WithHost2JSBridge
 data class BridgedContainers(
@@ -643,6 +662,9 @@ object BridgedTestValues {
   val annotationRange = BridgedAnnotationRange(start = 1, end = 5, annotation = annotationLink)
 
   // Distinct values, so a decode that resolves to the wrong class (or to both names) cannot pass.
+  val sealedChild = BridgedSealedChild(baseTag = "child", own = 7)
+  val sealedHolder = BridgedSealedHolder(value = sealedChild)
+
   val alignmentTopLevel = Alignment(value = 1)
   val alignmentNested = LineHeightStyle.Alignment(value = 2)
 }

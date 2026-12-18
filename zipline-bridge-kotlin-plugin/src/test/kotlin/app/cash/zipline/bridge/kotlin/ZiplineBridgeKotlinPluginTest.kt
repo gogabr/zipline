@@ -27,6 +27,7 @@ import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrarAdapter
 import org.junit.Test
 
 /** Confirm the bridge compiler plugin generates C bridge files for @WithJS2HostBridge classes. */
@@ -818,6 +819,59 @@ class ZiplineBridgeKotlinPluginTest {
     )
     assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode, result.messages)
     assertTrue(result.messages.contains("bridge: field 'Bag.stamp' has type 'java.util.UUID' that cannot cross the bridge"), result.messages)
+  }
+
+  /**
+   * A non-bridgeable member declared on an `abstract` or `sealed` base class is still rejected
+   * through the concrete subclass that inherits it. Filtering the bases out of `dispatchClasses`
+   * must not turn this into silent unsafe crossing: the subclass's converter reads the fake
+   * override, so the safety validation has to reject it there.
+   */
+  @Test
+  fun `bad field type inherited from an abstract or sealed base is rejected on the subclass`() {
+    val fromAbstract = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "InheritedFromAbstract.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        abstract class Base(open val bad: java.util.UUID)
+
+        class Child(override val bad: java.util.UUID) : Base(bad)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, fromAbstract.exitCode, fromAbstract.messages)
+    assertTrue(
+      fromAbstract.messages.contains("bridge: field 'Child.bad' has type 'java.util.UUID' that cannot cross the bridge"),
+      fromAbstract.messages,
+    )
+
+    val fromSealed = compileWithCOutputDir(
+      SourceFile.kotlin(
+        "InheritedFromSealed.kt",
+        """
+        package com.example
+
+        import app.cash.zipline.bridge.support.WithJS2HostBridge
+
+        @WithJS2HostBridge
+        sealed class Base(open val bad: java.util.UUID)
+
+        class Child(override val bad: java.util.UUID) : Base(bad)
+        """,
+      ),
+      cOutputDir = createTempDirectory("zipline-bridge-safety").toString(),
+    )
+    assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, fromSealed.exitCode, fromSealed.messages)
+    assertTrue(
+      fromSealed.messages.contains("bridge: field 'Child.bad' has type 'java.util.UUID' that cannot cross the bridge"),
+      fromSealed.messages,
+    )
   }
 
   @Test
@@ -2523,6 +2577,52 @@ class ZiplineBridgeKotlinPluginTest {
   }
 
   @Test
+  fun `hostname on an inherited open property of a sealed base is validated and read on the subclass`() {
+    val outputDir = createTempDirectory("zipline-bridge-test")
+    try {
+      // Invalid alias inherited from a sealed base: validateHostNames walks the override chain so
+      // the error names the concrete subclass's inherited property.
+      val invalid = compileRenamed(
+        outputDir.toString(),
+        """
+        @WithJS2HostBridge
+        sealed class SealedBase {
+          @HostName("")
+          open val renamed: Int = 1
+        }
+
+        class SealedChild : SealedBase()
+        """,
+      )
+      assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, invalid.exitCode, invalid.messages)
+      assertTrue(
+        invalid.messages.contains("@HostName(\"\") on com.example.SealedChild.renamed: the old name must not be empty"),
+        invalid.messages,
+      )
+
+      // Valid alias inherited from an abstract base: the concrete subclass's generated C reader
+      // falls back to the pre-rename JS name.
+      val valid = compileRenamed(
+        outputDir.toString(),
+        """
+        @WithJS2HostBridge
+        abstract class AbstractBase {
+          @HostName("oldName")
+          open val renamed: Int = 1
+        }
+
+        class AbstractChild : AbstractBase()
+        """,
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, valid.exitCode, valid.messages)
+      val cpp = outputDir.resolve("com_example_AbstractChild.cpp").toFile().readText()
+      assertTrue(cpp.contains("\"oldName\""), cpp)
+    } finally {
+      outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
   fun `hostname on an inline value class field is rejected`() {
     val outputDir = createTempDirectory("zipline-bridge-test")
     try {
@@ -2543,6 +2643,106 @@ class ZiplineBridgeKotlinPluginTest {
       )
     } finally {
       outputDir.toFile().deleteRecursively()
+    }
+  }
+
+  @Test
+  @OptIn(ExperimentalCompilerApi::class)
+  fun `annotated sealed and abstract bases emit no C Native keep-names or Bridge class while subclasses and abstract-member enums do`() {
+    val cDir = createTempDirectory("zipline-bridge-c")
+    val nativeDir = createTempDirectory("zipline-bridge-native")
+    try {
+      val result = compileWithBridgeOutputs(
+        SourceFile.kotlin(
+          "Hierarchy.kt",
+          """
+
+            package com.example
+
+            import app.cash.zipline.bridge.support.WithJS2HostBridge
+            import app.cash.zipline.bridge.support.WithHost2JSBridge
+
+            @WithJS2HostBridge
+            sealed class SealedBase(
+              private val secret: Int,
+              open val baseVisible: Int = 1,
+              open var inheritedOnly: Int = 5,
+            )
+
+            @WithJS2HostBridge
+            abstract class AbstractBase(private val aSecret: Int, open val aBaseVisible: Int = 3)
+
+            @WithJS2HostBridge
+            class ConcreteChild(
+              override val baseVisible: Int = 10,
+              private val childSecret: Int = 11,
+            ) : SealedBase(0, 1)
+
+            @WithJS2HostBridge
+            class ConcreteFromAbstract(
+              override val aBaseVisible: Int = 20,
+            ) : AbstractBase(0, 3)
+
+            @WithJS2HostBridge
+            enum class AbstractMemberEnum(val value: Int = 0) {
+              A(1) {
+                override fun label(): String = "a"
+              },
+              B(2) {
+                override fun label(): String = "b"
+              };
+
+              abstract fun label(): String
+            }
+                      """,
+        ),
+        cOutputDir = cDir.toString(),
+        nativeOutputDir = nativeDir.toString(),
+      )
+      assertEquals(KotlinCompilation.ExitCode.OK, result.exitCode, result.messages)
+
+      // No C or Native converter file for the non-instantiable bases.
+      val cFiles = cDir.toFile().listFiles { f -> f.extension == "cpp" }!!.map { it.name }.toSet()
+      assertFalse(cFiles.any { it.contains("SealedBase") || it.contains("AbstractBase") }, cFiles.toString())
+      assertTrue(cFiles.any { it.contains("ConcreteChild") }, cFiles.toString())
+      assertTrue(cFiles.any { it.contains("ConcreteFromAbstract") }, cFiles.toString())
+      assertTrue(cFiles.any { it.contains("AbstractMemberEnum") }, cFiles.toString())
+
+      val nativeFiles = nativeDir.toFile().listFiles { f -> f.extension == "kt" }!!.map { it.name }.toSet()
+      assertFalse(nativeFiles.any { it.contains("SealedBase") || it.contains("AbstractBase") }, nativeFiles.toString())
+      assertTrue(nativeFiles.any { it.contains("ConcreteChild") }, nativeFiles.toString())
+      assertTrue(nativeFiles.any { it.contains("AbstractMemberEnum") }, nativeFiles.toString())
+
+      // Keep-names omits bases and keeps subclass private properties.
+      val keepNames = cDir.resolve("bridge-keep-names.txt").toFile().readText()
+      assertFalse(keepNames.contains("SealedBase."), keepNames)
+      assertFalse(keepNames.contains("AbstractBase."), keepNames)
+      assertTrue(keepNames.contains("ConcreteChild.childSecret"), keepNames)
+
+      // Concrete subclass C/Native field reads include inherited base properties (including a
+      // mutable `var` the child does not override).
+      val childC = cDir.resolve("com_example_ConcreteChild.cpp").toFile().readText()
+      assertTrue(childC.contains("\"baseVisible\""), childC)
+      assertTrue(childC.contains("\"inheritedOnly\""), childC)
+      assertTrue(childC.contains("\"childSecret\""), childC)
+
+      val childNative = nativeDir.resolve("com_example_ConcreteChild_bridge_native.kt").toFile().readText()
+      assertTrue(childNative.contains("\"baseVisible\""), childNative)
+      assertTrue(childNative.contains("\"inheritedOnly\""), childNative)
+      assertTrue(childNative.contains("\"childSecret_1\""), childNative)
+
+      // No Bridge class for bases; concrete subclasses have Bridge.
+      val sealedBase = result.classLoader.loadClass("com.example.SealedBase")
+      assertTrue(sealedBase.classes.none { it.simpleName == "Bridge" }, "sealed base must have no Bridge")
+      val abstractBase = result.classLoader.loadClass("com.example.AbstractBase")
+      assertTrue(abstractBase.classes.none { it.simpleName == "Bridge" }, "abstract base must have no Bridge")
+      val concreteChild = result.classLoader.loadClass("com.example.ConcreteChild")
+      assertTrue(concreteChild.classes.any { it.simpleName == "Bridge" }, "concrete subclass must have Bridge")
+      val abstractMemberEnum = result.classLoader.loadClass("com.example.AbstractMemberEnum")
+      assertTrue(abstractMemberEnum.classes.none { it.simpleName == "Bridge" }, "enum must have no Bridge")
+    } finally {
+      cDir.toFile().deleteRecursively()
+      nativeDir.toFile().deleteRecursively()
     }
   }
 }
@@ -2664,6 +2864,40 @@ fun compileWithNativeOutputDir(
 }
 
 // -- Kotlin/Native bridge tests --
+
+/**
+ * Compiles with both C and Native bridge generation enabled (plus the FIR factory declarations),
+ * using the same custom registrar pattern as the other output-dir helpers.
+ */
+@ExperimentalCompilerApi
+fun compileWithBridgeOutputs(
+  sourceFile: SourceFile,
+  cOutputDir: String,
+  nativeOutputDir: String,
+): JvmCompilationResult {
+  val customRegistrar = object : CompilerPluginRegistrar() {
+    override val pluginId: String get() = BuildConfig.KOTLIN_PLUGIN_ID
+    override val supportsK2: Boolean get() = true
+
+    override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+      FirExtensionRegistrarAdapter.registerExtension(BridgeCreateFirConfigurator())
+      IrGenerationExtension.registerExtension(
+        ZiplineBridgeIrGenerationExtension(
+          cOutputDir = cOutputDir,
+          nativeOutputDir = nativeOutputDir,
+          isJsTarget = false,
+          bridgeCreateBodies = true,
+        ),
+      )
+    }
+  }
+  return KotlinCompilation().apply {
+    sources = listOf(sourceFile)
+    compilerPluginRegistrars = listOf(customRegistrar)
+    inheritClassPath = true
+  }.compile()
+}
+
 @OptIn(ExperimentalCompilerApi::class)
 class ZiplineBridgeNativePluginTest {
 
